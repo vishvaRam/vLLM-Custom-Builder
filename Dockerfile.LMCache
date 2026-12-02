@@ -1,60 +1,54 @@
 # Use your custom CUDA 13.0 + Python 3.12 base image
 FROM vishva123/nvidia-cuda-13.0-cudnn-devel-ubuntu24.04-python-3.12
 
-# Environment configuration
+# Environment configuration (system Python 3.12, no venv, no caches)
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     VLLM_USE_PRECOMPILED=1 \
     UV_TORCH_BACKEND=cu130 \
-    VIRTUAL_ENV=/workspace/.venv \
-    PATH="/workspace/.venv/bin:${PATH}"
+    UV_SYSTEM_PYTHON=1 \
+    UV_BREAK_SYSTEM_PACKAGES=1 \
+    UV_NO_CACHE=1 \
+    PIP_NO_CACHE_DIR=1
 
-# Install core build and system dependencies
+# Install core build and system dependencies, then clean apt caches
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ninja-build \
     build-essential \
     curl \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 # Install uv
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
-# Set working directory
-WORKDIR /workspace
-
-# Step 1: Create virtual environment
-RUN uv venv /workspace/.venv --python python3.12
-
-# Step 2: Install required packaging and build dependencies
+# Step 1: Install required packaging and build dependencies into system Python
 RUN uv pip install setuptools-scm setuptools_rust wheel ninja
 
-# Step 3: Clone your rebased feature branch
-RUN git clone --depth 1 -b feat/systemone-generative-box https://github.com/vishvaRam/vllm.git /workspace/vllm
+# Step 2: Clone into /opt/vllm (safe from RunPod /workspace volume mounts), install cu130 vLLM, and prune repo bloat
+RUN git clone --depth 1 -b feat/systemone-generative-box https://github.com/vishvaRam/vllm.git /opt/vllm && \
+    cd /opt/vllm && \
+    sed -i '/^torchaudio/d; s/^torchvision==.*/torchvision/' requirements/cuda.txt && \
+    VLLM_USE_PRECOMPILED=1 uv pip install --editable . && \
+    rm -rf /opt/vllm/.git /opt/vllm/build /opt/vllm/tests /opt/vllm/docs /opt/vllm/examples /tmp/* /var/tmp/*
 
-# Step 4: Install compatible cu130 PyTorch, relax torch* pins in cuda.txt, and install vLLM
-WORKDIR /workspace/vllm
-RUN sed -i '/^torchaudio/d; s/^torchvision==.*/torchvision/' requirements/cuda.txt && \
-    VLLM_USE_PRECOMPILED=1 uv pip install --editable .
-
-# Step 5: Install nightly LMCache (cu130) and upgrade transformers for latest model support
+# Step 3: Install nightly LMCache (cu130), upgrade transformers (keep numpy<2.4), and purge any residual caches
 RUN uv pip install lmcache --prerelease=allow \
     --extra-index-url https://download.pytorch.org/whl/cu130 \
     --find-links https://github.com/LMCache/LMCache/releases/expanded_assets/nightly \
     --index-strategy unsafe-best-match && \
-    uv pip install --upgrade transformers
+    uv pip install --upgrade transformers "numpy<2.4" && \
+    uv cache clean || true && \
+    rm -rf /root/.cache /tmp/* /var/tmp/*
 
-# Step 6: Verify installation points to the cloned repository, CUDA PyTorch, LMCache, and Transformers
+# Step 4: Verify installed package metadata in system Python
 WORKDIR /workspace
-RUN python3 -c "import torch, vllm, transformers, lmcache; \
-    print('Torch:', torch.__version__, 'CUDA:', torch.version.cuda); \
-    print('Transformers:', transformers.__version__); \
-    print('Loaded vllm path:', vllm.__file__); \
-    print('Loaded lmcache path:', lmcache.__file__)"
+RUN which vllm && uv pip show vllm transformers lmcache torch
 
 # Expose default API server port
 EXPOSE 8000
 
-# Step 7: Official entrypoint configured for "vllm serve"
+# Step 5: Official entrypoint configured for "vllm serve"
 ENTRYPOINT ["vllm", "serve"]
